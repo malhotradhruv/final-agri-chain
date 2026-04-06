@@ -1,289 +1,324 @@
 const express = require("express");
-const router = express.Router();
-const QRCode = require("qrcode");
-const bc = require("../utils/blockchain");
+
+const connectDB = require("../database");
 const Product = require("../models/Product");
 const Transaction = require("../models/Transaction");
+const fallbackStore = require("../utils/fallbackStore");
 
-// POST /api/batches - Farmer creates a batch
+const router = express.Router();
+
+function parseNumber(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function isDatabaseConnected() {
+  return connectDB.isDatabaseConnected();
+}
+
+function normalizeBatch(batch) {
+  const source = typeof batch.toJSON === "function" ? batch.toJSON() : { ...batch };
+  return {
+    id: String(source.id || source._id),
+    name: source.name,
+    quantity: Number(source.quantity),
+    price: Number(source.price),
+    stage: source.status || source.stage || "Farmer",
+    createdAt: source.createdAt,
+    updatedAt: source.updatedAt || source.createdAt,
+  };
+}
+
+async function recordTransaction(batch, action, message) {
+  const normalizedBatch = normalizeBatch(batch);
+
+  if (!isDatabaseConnected()) {
+    fallbackStore.addTransaction({ batch: normalizedBatch, action, message });
+    return;
+  }
+
+  try {
+    await Transaction.create({
+      batchId: batch._id,
+      action,
+      message,
+      snapshot: {
+        name: normalizedBatch.name,
+        quantity: normalizedBatch.quantity,
+        price: normalizedBatch.price,
+        status: normalizedBatch.status,
+      },
+    });
+  } catch (error) {
+    fallbackStore.addTransaction({ batch: normalizedBatch, action, message });
+  }
+}
+
+function handleRouteError(res, error, fallbackMessage) {
+  if (error.name === "CastError" || error.name === "ValidationError") {
+    return res.status(400).json({ error: error.message });
+  }
+
+  return res.status(500).json({ error: error.message || fallbackMessage });
+}
+
+function buildUpdateTransaction(previousBatch, nextBatch, updates) {
+  if (
+    (updates.status === "Consumer" || updates.status === "Completed") &&
+    previousBatch.status !== "Consumer" &&
+    previousBatch.status !== "Completed"
+  ) {
+    return {
+      action: "sold",
+      message: `Product lot "${nextBatch.name}" reached the consumer stage`,
+    };
+  }
+
+  if (updates.price !== undefined && Number(updates.price) !== Number(previousBatch.price)) {
+    return {
+      action: "price_updated",
+      message: `Market price updated for "${nextBatch.name}" from Rs. ${previousBatch.price} to Rs. ${nextBatch.price}`,
+    };
+  }
+
+  return {
+    action: "updated",
+    message: `Product lot "${nextBatch.name}" updated`,
+  };
+}
+
 router.post("/", async (req, res) => {
-  try {
-    const { productName, farmerName, location, quantity, farmerPrice, harvestDate, actorAddress } = req.body;
-    if (!productName || !farmerName || !location || !quantity || !farmerPrice) {
-      return res.status(400).json({ error: "Missing required fields" });
-    }
-    const batchId = await bc.createBatch({
-      productName, farmerName, location,
-      quantity: parseInt(quantity),
-      farmerPrice: parseInt(farmerPrice),
-      harvestDate: harvestDate ? Math.floor(new Date(harvestDate).getTime() / 1000) : Math.floor(Date.now() / 1000),
-      actorAddress
-    });
+  const { name, quantity, price, status } = req.body;
+  const parsedQuantity = parseNumber(quantity);
+  const parsedPrice = parseNumber(price);
 
-    // Create product in MongoDB
-    const product = new Product({
-      name: productName,
-      origin: location,
-      currentLocation: location,
-      price: parseInt(farmerPrice),
-      farmerName,
-      quantity: parseInt(quantity),
-      harvestDate: harvestDate ? new Date(harvestDate) : new Date(),
-      blockchainId: batchId,
-      history: [{
-        stage: 'Harvested',
-        location,
-        actor: farmerName,
-        notes: 'Batch created on blockchain'
-      }]
-    });
-
-    await product.save();
-
-    // Create transaction record
-    const transaction = new Transaction({
-      productId: product._id,
-      from: location,
-      to: location,
-      type: 'creation',
-      actor: farmerName,
-      notes: 'Batch created'
-    });
-
-    await transaction.save();
-
-    res.json({ success: true, batchId, productId: product._id, message: `Batch #${batchId} created on blockchain and database` });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+  if (!name || parsedQuantity == null || parsedPrice == null) {
+    return res.status(400).json({ error: "name, quantity, and price are required" });
   }
-});
 
-// GET /api/batches - List all batches
-router.get("/", async (req, res) => {
-  try {
-    const batches = await bc.getAllBatches();
-    res.json({ batches });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+  const input = {
+    name: String(name).trim(),
+    quantity: parsedQuantity,
+    price: parsedPrice,
+    status: status || "Farmer",
+  };
 
-// GET /api/batches/fraud/alerts - All fraud alerts
-router.get("/fraud/alerts", async (req, res) => {
-  try {
-    const batches = await bc.getAllBatches();
-    const alerts = batches
-      .filter(b => b.isFlagged)
-      .map(b => ({ batchId: b.id, productName: b.productName, reason: b.flagReason, trustScore: b.trustScore }));
-    res.json({ alerts });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// GET /api/batches/:id - Get single batch with full journey
-router.get("/:id", async (req, res) => {
-  try {
-    const id = parseInt(req.params.id);
-    const [batch, steps, priceHistory] = await Promise.all([
-      bc.getBatch(id),
-      bc.getSupplyChainSteps(id),
-      bc.getPriceHistory(id)
-    ]);
-
-    // Fraud analysis
-    const fraudFlags = [];
-    if (batch.isFlagged) {
-      batch.flagReason.split(" | ").filter(Boolean).forEach(r => fraudFlags.push(r));
-    }
-
-    // Check missing steps
-    const stageIndices = steps.map(s => s.stageIndex !== undefined ? s.stageIndex : 
-      ["Harvested","In Transit","At Warehouse","At Retail","Sold"].indexOf(s.stage));
-    const hasDistributor = stageIndices.some(i => i >= 1);
-    const hasRetail = stageIndices.some(i => i >= 3);
-    if (hasRetail && !hasDistributor) fraudFlags.push("Retail price set without distributor step");
-
-    // Price spike check
-    if (priceHistory.length >= 2) {
-      const first = priceHistory[0].price;
-      const last = priceHistory[priceHistory.length - 1].price;
-      if (last > first * 5) fraudFlags.push("Extreme price markup (>500% from farm price)");
-    }
-
-    // Trust score
-    const trustScore = batch.trustScore;
-    const trustLabel = trustScore >= 80 ? "High" : trustScore >= 50 ? "Medium" : "Low";
-
-    // Profit margin
-    const farmerPrice = batch.farmerPrice;
-    const retailPrice = batch.currentPrice;
-    const margin = farmerPrice > 0 ? (((retailPrice - farmerPrice) / farmerPrice) * 100).toFixed(1) : 0;
-
-    res.json({
+  if (!isDatabaseConnected()) {
+    const batch = fallbackStore.createBatch(input);
+    fallbackStore.addTransaction({
       batch,
-      steps,
-      priceHistory,
-      fraudFlags,
-      trustScore,
-      trustLabel,
-      margin,
-      isDemo: bc.isDemo()
+      action: "created",
+      message: `Product lot "${batch.name}" created`,
     });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+
+    return res.status(201).json({
+      success: true,
+      batch,
+      demoMode: true,
+      message: "Product lot created successfully using in-memory fallback",
+    });
+  }
+
+  try {
+    const batch = await Product.create(input);
+    await recordTransaction(batch, "created", `Product lot "${batch.name}" created`);
+
+    return res.status(201).json({
+      success: true,
+      batch: normalizeBatch(batch),
+      demoMode: false,
+      message: "Product lot created successfully",
+    });
+  } catch (error) {
+    const batch = fallbackStore.createBatch(input);
+    fallbackStore.addTransaction({
+      batch,
+      action: "created",
+      message: `Product lot "${batch.name}" created`,
+    });
+
+    return res.status(201).json({
+      success: true,
+      batch,
+      demoMode: true,
+      message: "Database failed, product lot created using in-memory fallback",
+    });
   }
 });
 
-// PUT /api/batches/:id/shipment - Distributor updates
-router.put("/:id/shipment", async (req, res) => {
-  try {
-    const id = parseInt(req.params.id);
-    const { location, notes, actorAddress, carrier, trackingNumber } = req.body;
-    if (!location) return res.status(400).json({ error: "Location is required" });
-    await bc.updateShipment({
-      batchId: id,
-      location,
-      notes: notes || "",
-      actorAddress,
-      carrier: carrier || "",
-      trackingNumber: trackingNumber || ""
+router.get("/", async (req, res) => {
+  if (!isDatabaseConnected()) {
+    return res.json({
+      success: true,
+      batches: fallbackStore.getBatches(),
+      demoMode: true,
     });
+  }
 
-    // Update MongoDB product
-    const product = await Product.findOne({ blockchainId: id });
-    if (product) {
-      const oldLocation = product.currentLocation;
-      product.currentLocation = location;
-      product.history.push({
-        stage: 'In Transit',
-        location,
-        actor: 'Distributor',
-        notes: notes || "",
-        carrier,
-        trackingNumber,
-        timestamp: new Date()
-      });
-      await product.save();
+  try {
+    const batches = await Product.find().sort({ createdAt: -1 });
+    return res.json({
+      success: true,
+      batches: batches.map(normalizeBatch),
+      demoMode: false,
+    });
+  } catch (error) {
+    return res.json({
+      success: true,
+      batches: fallbackStore.getBatches(),
+      demoMode: true,
+    });
+  }
+});
 
-      // Create transaction
-      const transaction = new Transaction({
-        productId: product._id,
-        from: oldLocation,
-        to: location,
-        type: 'shipment',
-        actor: 'Distributor',
-        notes,
-        carrier,
-        trackingNumber
-      });
-      await transaction.save();
+router.get("/:id", async (req, res) => {
+  if (!isDatabaseConnected()) {
+    const batch = fallbackStore.getBatch(req.params.id);
+    if (!batch) {
+      return res.status(404).json({ error: "Batch not found" });
     }
 
-    res.json({ success: true, message: "Shipment updated on blockchain and database" });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    return res.json({
+      success: true,
+      batch,
+      demoMode: true,
+    });
   }
-});
 
-// PUT /api/batches/:id/retail-price - Retailer updates price
-router.put("/:id/retail-price", async (req, res) => {
   try {
-    const id = parseInt(req.params.id);
-    const { newPrice, notes, actorAddress } = req.body;
-    if (!newPrice) return res.status(400).json({ error: "New price is required" });
-    await bc.updateRetailPrice({ batchId: id, newPrice: parseInt(newPrice), notes: notes || "", actorAddress });
-    const batch = await bc.getBatch(id);
+    const batch = await Product.findById(req.params.id);
+    if (!batch) {
+      const fallbackBatch = fallbackStore.getBatch(req.params.id);
+      if (!fallbackBatch) {
+        return res.status(404).json({ error: "Batch not found" });
+      }
 
-    // Update MongoDB product
-    const product = await Product.findOne({ blockchainId: id });
-    if (product) {
-      product.price = parseInt(newPrice);
-      product.history.push({
-        stage: 'At Retail',
-        location: product.currentLocation,
-        actor: 'Retailer',
-        notes: `Price updated to ${newPrice}`,
-        timestamp: new Date()
+      return res.json({
+        success: true,
+        batch: fallbackBatch,
+        demoMode: true,
       });
-      await product.save();
-
-      // Create transaction
-      const transaction = new Transaction({
-        productId: product._id,
-        from: product.currentLocation,
-        to: product.currentLocation,
-        type: 'price_update',
-        actor: 'Retailer',
-        notes,
-        price: parseInt(newPrice)
-      });
-      await transaction.save();
     }
 
-    res.json({ success: true, message: "Retail price updated", isFlagged: batch.isFlagged, flagReason: batch.flagReason });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// PUT /api/batches/:id/confirm-sale - Consumer confirms purchase
-router.put("/:id/confirm-sale", async (req, res) => {
-  try {
-    const id = parseInt(req.params.id);
-    const { location, notes, actorAddress } = req.body;
-    await bc.confirmSale({
-      batchId: id,
-      location: location || "Consumer Purchase Point",
-      notes: notes || "Consumer confirmed purchase",
-      actorAddress
+    return res.json({
+      success: true,
+      batch: normalizeBatch(batch),
+      demoMode: false,
     });
-
-    // Update MongoDB product
-    const product = await Product.findOne({ blockchainId: id });
-    if (product) {
-      product.currentLocation = location || "Sold";
-      product.history.push({
-        stage: 'Sold',
-        location: location || "Consumer Purchase Point",
-        actor: 'Consumer',
-        notes: notes || "Purchase confirmed",
-        timestamp: new Date()
+  } catch (error) {
+    const fallbackBatch = fallbackStore.getBatch(req.params.id);
+    if (fallbackBatch) {
+      return res.json({
+        success: true,
+        batch: fallbackBatch,
+        demoMode: true,
       });
-      await product.save();
-
-      // Create transaction
-      const transaction = new Transaction({
-        productId: product._id,
-        from: product.currentLocation,
-        to: location || "Sold",
-        type: 'sale',
-        actor: 'Consumer',
-        notes
-      });
-      await transaction.save();
     }
 
-    res.json({ success: true, message: "Consumer purchase confirmed on blockchain and database" });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    return handleRouteError(res, error, "Failed to fetch batch");
   }
 });
 
-// GET /api/batches/:id/qr - Generate QR code
-router.get("/:id/qr", async (req, res) => {
-  try {
-    const id = parseInt(req.params.id);
-    const frontendUrl = process.env.FRONTEND_URL || "http://localhost:3000";
-    const url = `${frontendUrl}/scan/${id}`;
-    const qrDataUrl = await QRCode.toDataURL(url, {
-      width: 300,
-      margin: 2,
-      color: { dark: "#1a472a", light: "#ffffff" }
+router.put("/:id", async (req, res) => {
+  const updates = {};
+
+  if (req.body.name !== undefined) {
+    updates.name = String(req.body.name).trim();
+  }
+
+  if (req.body.quantity !== undefined) {
+    const parsedQuantity = parseNumber(req.body.quantity);
+    if (parsedQuantity == null) {
+      return res.status(400).json({ error: "quantity must be a valid number" });
+    }
+    updates.quantity = parsedQuantity;
+  }
+
+  if (req.body.price !== undefined) {
+    const parsedPrice = parseNumber(req.body.price);
+    if (parsedPrice == null) {
+      return res.status(400).json({ error: "price must be a valid number" });
+    }
+    updates.price = parsedPrice;
+  }
+
+  if (req.body.status !== undefined) {
+    updates.status = req.body.status;
+  }
+
+  if (!isDatabaseConnected()) {
+    const previousBatch = fallbackStore.getBatch(req.params.id);
+    if (!previousBatch) {
+      return res.status(404).json({ error: "Batch not found" });
+    }
+
+    const batch = fallbackStore.updateBatch(req.params.id, updates);
+    const transactionEntry = buildUpdateTransaction(previousBatch, batch, updates);
+    fallbackStore.addTransaction({
+      batch,
+      action: transactionEntry.action,
+      message: transactionEntry.message,
     });
-    res.json({ qrCode: qrDataUrl, url, batchId: id });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+
+    return res.json({
+      success: true,
+      batch,
+      demoMode: true,
+      message: "Product lot updated using in-memory fallback",
+    });
+  }
+
+  try {
+    const previousBatch = await Product.findById(req.params.id);
+    if (!previousBatch) {
+      const fallbackBatch = fallbackStore.getBatch(req.params.id);
+      if (!fallbackBatch) {
+        return res.status(404).json({ error: "Batch not found" });
+      }
+
+      const batch = fallbackStore.updateBatch(req.params.id, updates);
+      return res.json({
+        success: true,
+        batch,
+        demoMode: true,
+        message: "Product lot updated using in-memory fallback",
+      });
+    }
+
+    const batch = await Product.findByIdAndUpdate(req.params.id, updates, {
+      new: true,
+      runValidators: true,
+    });
+
+    const transactionEntry = buildUpdateTransaction(normalizeBatch(previousBatch), normalizeBatch(batch), updates);
+    await recordTransaction(batch, transactionEntry.action, transactionEntry.message);
+
+    return res.json({
+      success: true,
+      batch: normalizeBatch(batch),
+      demoMode: false,
+      message: "Product lot updated successfully",
+    });
+  } catch (error) {
+    const previousBatch = fallbackStore.getBatch(req.params.id);
+    if (previousBatch) {
+      const batch = fallbackStore.updateBatch(req.params.id, updates);
+      const transactionEntry = buildUpdateTransaction(previousBatch, batch, updates);
+      fallbackStore.addTransaction({
+        batch,
+        action: transactionEntry.action,
+        message: transactionEntry.message,
+      });
+
+      return res.json({
+        success: true,
+        batch,
+        demoMode: true,
+        message: "Database failed, product lot updated using in-memory fallback",
+      });
+    }
+
+    return handleRouteError(res, error, "Failed to update batch");
   }
 });
 

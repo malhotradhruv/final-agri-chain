@@ -1,93 +1,49 @@
-const mongoose = require('mongoose');
+const mongoose = require("mongoose");
 
-const productSchema = new mongoose.Schema({
-  name: {
-    type: String,
-    required: true,
-    trim: true
-  },
-  origin: {
-    type: String,
-    required: true,
-    trim: true
-  },
-  currentLocation: {
-    type: String,
-    required: true,
-    trim: true
-  },
-  price: {
-    type: Number,
-    required: true,
-    min: 0
-  },
-  history: [{
-    stage: {
+const productSchema = new mongoose.Schema(
+  {
+    name: {
       type: String,
       required: true,
-      enum: ['Harvested', 'In Transit', 'At Warehouse', 'At Retail', 'Sold']
+      trim: true,
     },
-    location: {
+    quantity: {
+      type: Number,
+      required: true,
+      min: 0,
+    },
+    price: {
+      type: Number,
+      required: true,
+      min: 0,
+    },
+    status: {
       type: String,
-      required: true
+      required: true,
+      enum: ["Farmer", "Distributor", "Retailer", "Consumer", "Created", "Processing", "Completed"],
+      default: "Farmer",
     },
-    timestamp: {
-      type: Date,
-      default: Date.now
+  },
+  {
+    timestamps: true,
+    versionKey: false,
+    toJSON: {
+      virtuals: true,
+      transform: (doc, ret) => {
+        ret.id = ret._id.toString();
+        delete ret._id;
+        return ret;
+      },
     },
-    actor: {
-      type: String,
-      trim: true
+    toObject: {
+      virtuals: true,
+      transform: (doc, ret) => {
+        ret.id = ret._id.toString();
+        delete ret._id;
+        return ret;
+      },
     },
-    notes: {
-      type: String,
-      trim: true
-    },
-    carrier: {
-      type: String,
-      trim: true
-    },
-    trackingNumber: {
-      type: String,
-      trim: true
-    }
-  }],
-  farmerName: {
-    type: String,
-    trim: true
-  },
-  quantity: {
-    type: Number,
-    min: 0
-  },
-  harvestDate: {
-    type: Date
-  },
-  blockchainId: {
-    type: Number,
-    unique: true
-  },
-  isFlagged: {
-    type: Boolean,
-    default: false
-  },
-  flagReason: {
-    type: String,
-    trim: true
-  },
-  trustScore: {
-    type: Number,
-    min: 0,
-    max: 100,
-    default: 100
   }
-}, {
-  timestamps: true
-});
+);
 
-// Index for efficient queries
-productSchema.index({ name: 1, origin: 1 });
-productSchema.index({ currentLocation: 1 });
-productSchema.index({ 'history.timestamp': -1 });
-
-module.exports = mongoose.model('Product', productSchema);
+module.exports = mongoose.model("Product", productSchema);

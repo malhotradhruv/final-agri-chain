@@ -1,112 +1,100 @@
 const express = require("express");
-const router = express.Router();
+
+const connectDB = require("../database");
 const Transaction = require("../models/Transaction");
+const fallbackStore = require("../utils/fallbackStore");
 
-// GET /api/transactions - Get all transactions
+const router = express.Router();
+
+function isDatabaseConnected() {
+  return connectDB.isDatabaseConnected();
+}
+
+function handleRouteError(res, error, fallbackMessage) {
+  if (error.name === "CastError") {
+    return res.status(400).json({ error: error.message });
+  }
+
+  return res.status(500).json({ error: error.message || fallbackMessage });
+}
+
 router.get("/", async (req, res) => {
-  try {
-    const { page = 1, limit = 10, productId, type } = req.query;
-    const query = {};
-
-    if (productId) {
-      query.productId = productId;
-    }
-
-    if (type) {
-      query.type = type;
-    }
-
-    const transactions = await Transaction.find(query)
-      .populate('productId', 'name origin')
-      .sort({ timestamp: -1 })
-      .limit(limit * 1)
-      .skip((page - 1) * limit);
-
-    const total = await Transaction.countDocuments(query);
-
-    res.json({
-      transactions,
-      pagination: {
-        page: parseInt(page),
-        limit: parseInt(limit),
-        total,
-        pages: Math.ceil(total / limit)
-      }
+  if (!isDatabaseConnected()) {
+    return res.json({
+      success: true,
+      transactions: fallbackStore.getTransactions(),
+      demoMode: true,
     });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+  }
+
+  try {
+    const transactions = await Transaction.find()
+      .populate("batchId", "name quantity price status createdAt updatedAt")
+      .sort({ createdAt: -1 });
+
+    return res.json({
+      success: true,
+      transactions: transactions.map((transaction) => transaction.toJSON()),
+      demoMode: false,
+    });
+  } catch (error) {
+    return res.json({
+      success: true,
+      transactions: fallbackStore.getTransactions(),
+      demoMode: true,
+    });
   }
 });
 
-// GET /api/transactions/:id - Get single transaction
 router.get("/:id", async (req, res) => {
-  try {
-    const transaction = await Transaction.findById(req.params.id)
-      .populate('productId', 'name origin currentLocation');
-
+  if (!isDatabaseConnected()) {
+    const transaction = fallbackStore.getTransactions().find((item) => item.id === req.params.id);
     if (!transaction) {
       return res.status(404).json({ error: "Transaction not found" });
     }
 
-    res.json({ transaction });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// POST /api/transactions - Create a transaction (usually done automatically)
-router.post("/", async (req, res) => {
-  try {
-    const { productId, from, to, type, actor, notes, price, carrier, trackingNumber } = req.body;
-
-    if (!productId || !from || !to || !type) {
-      return res.status(400).json({ error: "Missing required fields: productId, from, to, type" });
-    }
-
-    const transaction = new Transaction({
-      productId,
-      from,
-      to,
-      type,
-      actor,
-      notes,
-      price,
-      carrier,
-      trackingNumber
-    });
-
-    await transaction.save();
-
-    res.status(201).json({
+    return res.json({
       success: true,
       transaction,
-      message: "Transaction recorded"
+      demoMode: true,
     });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
   }
-});
 
-// GET /api/transactions/stats - Get transaction statistics
-router.get("/stats/overview", async (req, res) => {
   try {
-    const totalTransactions = await Transaction.countDocuments();
-    const transactionsByType = await Transaction.aggregate([
-      { $group: { _id: "$type", count: { $sum: 1 } } }
-    ]);
+    const transaction = await Transaction.findById(req.params.id).populate(
+      "batchId",
+      "name quantity price status createdAt updatedAt"
+    );
 
-    const recentTransactions = await Transaction.find()
-      .populate('productId', 'name')
-      .sort({ timestamp: -1 })
-      .limit(5);
+    if (!transaction) {
+      const fallback = fallbackStore.getTransactions().find((item) => item.id === req.params.id);
+      if (!fallback) {
+        return res.status(404).json({ error: "Transaction not found" });
+      }
 
-    res.json({
-      totalTransactions,
-      transactionsByType,
-      recentTransactions
+      return res.json({
+        success: true,
+        transaction: fallback,
+        demoMode: true,
+      });
+    }
+
+    return res.json({
+      success: true,
+      transaction: transaction.toJSON(),
+      demoMode: false,
     });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+  } catch (error) {
+    const fallback = fallbackStore.getTransactions().find((item) => item.id === req.params.id);
+    if (fallback) {
+      return res.json({
+        success: true,
+        transaction: fallback,
+        demoMode: true,
+      });
+    }
+
+    return handleRouteError(res, error, "Failed to fetch transaction");
   }
 });
 

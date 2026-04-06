@@ -1,91 +1,112 @@
 const express = require("express");
+
 const router = express.Router();
-const OpenAI = require("openai");
 
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
+const baselinePrices = {
+  tomato: 36,
+  tomatoes: 36,
+  rice: 58,
+  basmati: 72,
+  mango: 95,
+  potato: 28,
+  potatoes: 28,
+  onion: 32,
+  wheat: 40,
+  banana: 34,
+};
 
-// POST /api/ai/analyze - Analyze product history for insights
-router.post("/analyze", async (req, res) => {
+function getBaselinePrice(productName) {
+  const normalized = String(productName || "").toLowerCase();
+  const matchedKey = Object.keys(baselinePrices).find((key) => normalized.includes(key));
+  return matchedKey ? baselinePrices[matchedKey] : 50;
+}
+
+function buildPrediction({ productName, quantity, price }) {
+  const normalizedQuantity = Number(quantity);
+  const normalizedPrice = Number(price);
+  const baselinePrice = getBaselinePrice(productName);
+  const reasons = [];
+  let score = 0;
+
+  if (normalizedQuantity < 120) {
+    score += 2;
+    reasons.push("Lower available stock can push prices upward.");
+  } else if (normalizedQuantity > 500) {
+    score -= 2;
+    reasons.push("Higher inventory suggests oversupply pressure in local markets.");
+  } else {
+    reasons.push("Current stock level is balanced for regular distribution demand.");
+  }
+
+  if (normalizedPrice < baselinePrice * 0.9) {
+    score += 2;
+    reasons.push("Current price is below the typical market benchmark, leaving room for appreciation.");
+  } else if (normalizedPrice > baselinePrice * 1.15) {
+    score -= 2;
+    reasons.push("Current price is already above benchmark, which may slow buyer demand.");
+  } else {
+    reasons.push("Current price is close to benchmark and likely to stay stable.");
+  }
+
+  if (/(organic|premium|fresh|export)/i.test(productName)) {
+    score += 1;
+    reasons.push("Higher-grade produce tends to attract stronger demand and better margins.");
+  }
+
+  const direction = score >= 1 ? "increase" : score <= -1 ? "decrease" : "stable";
+  const movePercent = direction === "stable" ? 2 : Math.min(15, Math.max(4, Math.abs(score) * 4));
+  const predictedPrice =
+    direction === "increase"
+      ? normalizedPrice * (1 + movePercent / 100)
+      : direction === "decrease"
+        ? normalizedPrice * (1 - movePercent / 100)
+        : normalizedPrice * 1.02;
+  const suggestion = direction === "increase" ? "Hold stock" : "Sell now";
+
+  return {
+    productName,
+    currentPrice: normalizedPrice,
+    quantity: normalizedQuantity,
+    prediction: direction,
+    suggestedPrice: Number(predictedPrice.toFixed(2)),
+    suggestion,
+    confidence: score === 0 ? "medium" : Math.abs(score) >= 3 ? "high" : "medium",
+    reason: reasons.join(" "),
+    factors: reasons,
+  };
+}
+
+router.post("/predict", async (req, res) => {
   try {
-    const { productHistory, productName, currentPrice, origin } = req.body;
+    const { productName, quantity, price } = req.body;
 
-    if (!productHistory || !Array.isArray(productHistory)) {
-      return res.status(400).json({ error: "Product history is required and must be an array" });
+    if (!productName || quantity === undefined || price === undefined) {
+      return res.status(400).json({
+        error: "productName, quantity, and price are required",
+      });
     }
 
-    // Prepare the data for analysis
-    const historyText = productHistory.map(step =>
-      `${step.stage}: ${step.location} (${new Date(step.timestamp).toLocaleDateString()}) - ${step.notes || 'No notes'}`
-    ).join('\n');
+    const normalizedQuantity = Number(quantity);
+    const normalizedPrice = Number(price);
 
-    const prompt = `
-You are an AI analyst for an agriculture supply chain platform. Analyze the following product journey and provide insights.
+    if (!Number.isFinite(normalizedQuantity) || !Number.isFinite(normalizedPrice)) {
+      return res.status(400).json({
+        error: "quantity and price must be valid numbers",
+      });
+    }
 
-Product: ${productName || 'Unknown Product'}
-Origin: ${origin || 'Unknown'}
-Current Price: ${currentPrice || 'Unknown'}
-
-Product History:
-${historyText}
-
-Please provide insights in the following categories:
-1. Price Changes: Analyze any price fluctuations and their implications
-2. Delays: Identify any potential delays in the supply chain
-3. Suspicious Activity: Flag any unusual patterns or potential fraud indicators
-4. Recommendations: Suggest improvements or actions to optimize the supply chain
-
-Keep your response concise but informative, using bullet points for clarity. Focus on actionable insights.
-`;
-
-    const completion = await openai.chat.completions.create({
-      model: "gpt-3.5-turbo",
-      messages: [
-        {
-          role: "system",
-          content: "You are a supply chain analyst specializing in agriculture products. Provide clear, actionable insights based on product journey data."
-        },
-        {
-          role: "user",
-          content: prompt
-        }
-      ],
-      max_tokens: 500,
-      temperature: 0.7,
+    const result = buildPrediction({
+      productName: String(productName).trim(),
+      quantity: normalizedQuantity,
+      price: normalizedPrice,
     });
 
-    const insights = completion.choices[0].message.content;
-
-    res.json({
+    return res.json({
       success: true,
-      insights: insights,
-      analyzedAt: new Date().toISOString()
+      result,
     });
-
   } catch (error) {
-    console.error('AI Analysis error:', error);
-
-    // Fallback response if OpenAI fails
-    const fallbackInsights = `
-## AI Analysis Unavailable
-We're currently unable to generate AI insights. This could be due to:
-- API service temporarily unavailable
-- Missing API configuration
-
-**Basic Analysis:**
-- Product has ${req.body.productHistory?.length || 0} recorded steps in its journey
-- Origin: ${req.body.origin || 'Not specified'}
-- Current Price: ${req.body.currentPrice || 'Not specified'}
-
-Please try again later or contact support if the issue persists.
-`;
-
-    res.status(500).json({
-      error: "AI analysis failed",
-      insights: fallbackInsights,
-      fallback: true
-    });
+    return res.status(500).json({ error: error.message || "Failed to generate AI prediction" });
   }
 });
 
